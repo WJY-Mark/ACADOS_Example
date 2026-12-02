@@ -438,6 +438,15 @@ def safe_mkdir_recursive(directory, overwrite=False):
                 print("Error while removing directory {}".format(directory))
 
 
+def compute_delta_C(vx, lf=VEHICLE_LF):
+    """
+    Row of the linear δ constraint for a given stage:
+      δ_lin = β + (lf/vx)*ẏ − (FYF_SCALE/CF_FIT)*Fyf_n
+    The lf/vx term depends on the stage vx, so C must be set per stage at solve time.
+    """
+    return np.array([[1.0, lf / vx, 0.0, 0.0, -FYF_SCALE / CF_FIT]])
+
+
 def set_acados_model(stage_n, tf, time_steps=None):
     """
     time_steps: optional array of length stage_n specifying per-stage dt.
@@ -506,15 +515,11 @@ def set_acados_model(stage_n, tf, time_steps=None):
     # ------------------------------------------------------------------
     # Constraint 1: Front wheel angle (linear path constraint)
     #   δ_lin = β + (lf/vx_nom)*ẏ − (FYF_SCALE/CF_FIT)*Fyf_n ∈ [DELTA_MIN, DELTA_MAX]
-    #   C*x + D*u ∈ [lg, ug]   (C constant for fixed vx_nom, CF_FIT, FYF_SCALE)
+    #   C*x + D*u ∈ [lg, ug]
+    #   C built here with vx_nom as a placeholder; run_single_solve overwrites
+    #   it per stage with the stage vx (see compute_delta_C).
     # ------------------------------------------------------------------
-    C_delta = np.array([[
-        1.0,
-        VEHICLE_LF / VX_NOMINAL,
-        0.0,
-        0.0,
-        -FYF_SCALE / CF_FIT,
-    ]])
+    C_delta = compute_delta_C(VX_NOMINAL)
     D_delta = np.zeros((1, nu))
     # Intermediate stages (1 .. N-1)
     ocp.constraints.C = C_delta
@@ -609,6 +614,7 @@ def set_acados_model(stage_n, tf, time_steps=None):
     ocp.solver_options.tf = tf
     # ocp.solver_options.hpipm_mode = "BALANCE"
     ocp.solver_options.hpipm_mode = "SPEED_ABS"
+    # ocp.solver_options.qp_solver_iter_max = 100   # HPIPM max IPM iterations (acados default 50)
     ocp.solver_options.qp_solver_warm_start = 1
     ocp.solver_options.nlp_solver_warm_start_first_qp = True
     # ocp.solver_options.nlp_solver_ext_qp_res = 1
@@ -828,6 +834,8 @@ def plot_acados_results(
     ws_x=None,
     ws_u=None,
     vx_list=None,
+    delta_C_list=None,
+    delta_D_list=None,
 ):
     """
     Plot the results from Acados solver for the 5-state ESA MPC model.
@@ -849,6 +857,9 @@ def plot_acados_results(
         ws_x: optional array (N+1, 5) — warm-start states (plotted for comparison).
         ws_u: optional array (N, 1)   — warm-start controls (plotted for comparison).
         vx_list: optional array/list (N+1,) — longitudinal velocity per node for lateral accel plot.
+        delta_C_list, delta_D_list: optional list length N+1 of the C / D matrices read back
+            from the solver (get_delta_CD_from_solver); δ = C[0]·x + D[0]·u is plotted as
+            the value the solver actually constrains.
     """
     x = np.array(x)
     u = np.array(u)
@@ -942,7 +953,11 @@ def plot_acados_results(
                                    squeeze=False)
         ax_d = axes2[0, 0]
 
-        lf_over_vx = VEHICLE_LF / VX_NOMINAL
+        # Per-node lf/vx to match the per-stage C used by the solver
+        if has_vx:
+            lf_over_vx = VEHICLE_LF / np.array(vx_list[:N + 1], dtype=float)
+        else:
+            lf_over_vx = np.full(N + 1, VEHICLE_LF / VX_NOMINAL)
         delta_traj = (
             x[:, IDX_BETA]
             + lf_over_vx * x[:, IDX_YAW_RATE]
@@ -972,13 +987,32 @@ def plot_acados_results(
             linewidth=2,
             label=r'$\delta_{\mathrm{lin}}$ = β + (lf/v$_x$)·ẏ − F$_{yf}$/C$_f$',
         )
+        has_delta_CD = (
+            delta_C_list is not None
+            and delta_D_list is not None
+            and len(delta_C_list) == N + 1
+            and len(delta_D_list) == N + 1
+        )
+        if has_delta_CD:
+            # value the solver actually constrains: row 0 of C·x + D·u (no u at stage N)
+            delta_solver = np.zeros(N + 1)
+            for k in range(N + 1):
+                C_k = np.asarray(delta_C_list[k])
+                D_k = np.asarray(delta_D_list[k])
+                delta_solver[k] = C_k[0, :] @ x[k]
+                if k < N and D_k.size:
+                    delta_solver[k] += D_k[0, :] @ u[k]
+            ax_d.plot(t_x, delta_solver, 'm-.', linewidth=1.8,
+                      label=r'$\delta_{\mathrm{solver}}$ = C·x + D·u (from solver)')
+            print(f"δ plot: max|δ_solver - δ_lin| = "
+                  f"{np.max(np.abs(delta_solver - delta_traj)):.3e} rad")
         ax_d.step(t_x, d_lo, 'g--', linewidth=1.2, where='post',
                   label='DELTA_MIN')
         ax_d.step(t_x, d_hi, 'r--', linewidth=1.2, where='post',
                   label='DELTA_MAX')
         if has_x0:
             delta_x0 = (x0[IDX_BETA]
-                        + lf_over_vx * x0[IDX_YAW_RATE]
+                        + lf_over_vx[0] * x0[IDX_YAW_RATE]
                         - (FYF_SCALE / CF_FIT) * x0[IDX_FYF])
             ax_d.plot(0.0, delta_x0, 'r*', markersize=12, zorder=5,
                       label=f'x0 δ={delta_x0:.4f}')
@@ -1183,6 +1217,136 @@ def print_qp_residual_report(acados_solver, N, qp_res, nlp_res):
     print("=" * 70 + "\n")
 
 
+# acados return codes (acados/utils/types.h)
+ACADOS_STATUS_NAMES = {
+    -1: "UNKNOWN", 0: "SUCCESS", 1: "NAN_DETECTED", 2: "MAXITER",
+    3: "MINSTEP", 4: "QP_FAILURE", 5: "READY", 6: "UNBOUNDED",
+    7: "TIMEOUT", 8: "QPSCALING_BOUNDS_NOT_SATISFIED", 9: "INFEASIBLE",
+}
+# HPIPM exit tolerances, overwritten by acados after hpipm_mode is set
+# (acados/dense_qp/dense_qp_hpipm.c: dense_qp_hpipm_opts_overwrite_mode_opts)
+HPIPM_TOL = {"stat": 1e-6, "eq": 1e-8, "ineq": 1e-8, "comp": 1e-8}
+
+
+def get_delta_CD_from_solver(acados_solver, N):
+    """
+    Read the general linear constraint matrices C_k, D_k (δ constraint, lg <= C·x + D·u <= ug)
+    from the QP of the last solve. Returns (C_list, D_list), each of length N+1; stage N has
+    no u, so D_N is an empty (ng, 0) array.
+    """
+    C_list, D_list = [], []
+    for k in range(N + 1):
+        C_k = np.atleast_2d(np.asarray(acados_solver.get_from_qp_in(k, "C"), dtype=float))
+        if k < N:
+            D_k = np.atleast_2d(np.asarray(acados_solver.get_from_qp_in(k, "D"), dtype=float))
+        else:
+            D_k = np.zeros((C_k.shape[0], 0))
+        C_list.append(C_k)
+        D_list.append(D_k)
+    return C_list, D_list
+
+
+def print_qp_convergence_report(acados_solver, N):
+    """
+    Check whether the QP of the last SQP_RTI call converged.
+
+    Note: SQP_RTI only treats QP status other than SUCCESS / MAXITER as failure,
+    so NLP status stays 0 even if HPIPM stopped at qp_solver_iter_max.
+    Do NOT call get_stats('qp_tau_iter') here: dense_qp_hpipm (FULL_CONDENSING)
+    does not provide it and calls exit(1).
+    """
+    print("\n" + "=" * 70)
+    print("QP CONVERGENCE REPORT")
+    print("=" * 70)
+
+    opts = acados_solver.acados_ocp.solver_options
+    iter_max = getattr(opts, "qp_solver_iter_max", 50)
+    ext_qp_res = bool(getattr(opts, "nlp_solver_ext_qp_res", 0))
+    rti_log_res = bool(getattr(opts, "rti_log_residuals", 0))
+    print(f"  nlp_solver={opts.nlp_solver_type}  qp_solver={opts.qp_solver}  "
+          f"hpipm_mode={opts.hpipm_mode}  qp_iter_max={iter_max}  "
+          f"qp_warm_start={opts.qp_solver_warm_start}  ext_qp_res={int(ext_qp_res)}")
+
+    # statistics rows: [iter, qp_stat, qp_iter, (qp_res x4 if ext_qp_res),
+    #                   (nlp_res x4 if rti_log_residuals)]
+    # columns: 0 = preparation (empty for RTI), last = feedback QP
+    stat = acados_solver.get_stats("statistics")
+    n_rows, n_cols = stat.shape
+    last = n_cols - 1
+    qp_stat = int(stat[1, last])
+    qp_iter = int(stat[2, last])
+    print(f"\n  statistics matrix: {n_rows} rows x {n_cols} cols (use last col)")
+
+    stat_name = ACADOS_STATUS_NAMES.get(qp_stat, "?")
+    print(f"  QP status : {qp_stat} ({stat_name})")
+    print(f"  QP iter   : {qp_iter} / {iter_max}"
+          + ("   <-- hit qp_solver_iter_max" if qp_iter >= iter_max else ""))
+    print(f"  NLP status: {acados_solver.status} "
+          f"({ACADOS_STATUS_NAMES.get(acados_solver.status, '?')})")
+    if qp_stat == 2 and acados_solver.status == 0:
+        print("  WARNING: QP hit MAXITER but SQP_RTI still reports NLP status 0, "
+              "the step is from a non-converged QP")
+
+    res_ok = True
+    if ext_qp_res and n_rows >= 7:
+        # ocp_qp_res_compute_nrm_inf on the expanded (non-condensed) OCP QP;
+        # HPIPM checks the condensed dense QP, so values can differ slightly.
+        qp_res = {"stat": stat[3, last], "eq": stat[4, last],
+                  "ineq": stat[5, last], "comp": stat[6, last]}
+        print("\n  QP residuals (inf-norm) vs HPIPM tol:")
+        for key in ["stat", "eq", "ineq", "comp"]:
+            val, tol = qp_res[key], HPIPM_TOL[key]
+            ok = np.isfinite(val) and val <= tol
+            res_ok &= bool(ok)
+            print(f"    {key:<5} {val:11.3e}  tol {tol:8.1e}  {'OK' if ok else 'EXCEED'}")
+    else:
+        print("\n  QP residuals: N/A (set ocp.solver_options.nlp_solver_ext_qp_res = 1)")
+    if rti_log_res:
+        r0 = 3 + 4 * int(ext_qp_res)
+        if n_rows >= r0 + 4:
+            print(f"  NLP residuals (rti_log_residuals): stat {stat[r0, last]:.3e}  "
+                  f"eq {stat[r0 + 1, last]:.3e}  ineq {stat[r0 + 2, last]:.3e}  "
+                  f"comp {stat[r0 + 3, last]:.3e}")
+
+    # NaN / Inf check of the QP-updated iterate
+    bad = []
+    for k in range(N + 1):
+        fields = ["x", "lam"] + (["u", "pi"] if k < N else [])
+        for f in fields:
+            v = acados_solver.get(k, f)
+            if v.size and not np.all(np.isfinite(v)):
+                bad.append(f"{f}[{k}]")
+    print(f"\n  NaN/Inf in solution: {', '.join(bad) if bad else 'none'}")
+
+    # active slacks; order is idxsbx first, then idxsg
+    names_mid = ["lat", "delta"]
+    slack_max = {}
+    for k in range(N + 1):
+        sl = acados_solver.get(k, "sl")
+        su = acados_solver.get(k, "su")
+        if sl.size == 0:
+            continue
+        names = ["delta"] if k == 0 else names_mid[:sl.size]
+        for j, name in enumerate(names):
+            s = max(sl[j], su[j])
+            if s > slack_max.get(name, (0.0, -1))[0]:
+                slack_max[name] = (s, k)
+    if slack_max:
+        print("  max slack (> 0 means soft constraint violated):")
+        for name in ["lat", "delta"]:
+            if name in slack_max:
+                s, k = slack_max[name]
+                print(f"    {name:<6} {s:11.3e}  at stage {k}")
+    else:
+        print("  max slack: all zero")
+
+    converged = (qp_stat == 0 and qp_iter < iter_max and not bad)
+    print(f"\n  ==> QP 收敛: {'是' if converged else '否'}"
+          + ("" if res_ok else "  (ext QP 残差超过 HPIPM tol，见上表)"))
+    print("=" * 70 + "\n", flush=True)
+    return converged
+
+
 def run_single_solve(print_diagnostics, acados_solver, sim_solver, N, time_steps, x0, phys_params,
                      y_ref, y_ref_e, lat_lb_list, lat_ub_list,
                      delta_min_list, delta_max_list, dfyf_lb_list, dfyf_ub_list):
@@ -1207,6 +1371,9 @@ def run_single_solve(print_diagnostics, acados_solver, sim_solver, N, time_steps
         if i >= 1:
             acados_solver.constraints_set(i, "lbx", lat_lb_list[i])
             acados_solver.constraints_set(i, "ubx", lat_ub_list[i])
+        # δ constraint row uses the stage vx / lf (phys_params: [vx, ..., lf(6), ...])
+        acados_solver.constraints_set(
+            i, "C", compute_delta_C(phys_params[i][0], phys_params[i][6]))
         acados_solver.constraints_set(i, "lg", np.array([delta_min_list[i]]))
         acados_solver.constraints_set(i, "ug", np.array([delta_max_list[i]]))
         acados_solver.constraints_set(i, "lbu", np.array([dfyf_lb_list[i]]))
@@ -1217,6 +1384,8 @@ def run_single_solve(print_diagnostics, acados_solver, sim_solver, N, time_steps
         acados_solver.cost_set(N, "yref", y_ref_e)
     acados_solver.constraints_set(N, "lbx", lat_lb_list[N])
     acados_solver.constraints_set(N, "ubx", lat_ub_list[N])
+    acados_solver.constraints_set(
+        N, "C", compute_delta_C(phys_params[-1][0], phys_params[-1][6]))
     acados_solver.constraints_set(N, "lg", np.array([delta_min_list[N]]))
     acados_solver.constraints_set(N, "ug", np.array([delta_max_list[N]]))
 
@@ -1506,6 +1675,11 @@ def run_benchmark(n_calls=1, plot_call_idx=0):
         print(f"\nPlotting call #{plot_call_idx}:  status={r['status']}  "
               f"elapsed={r['elapsed_ms']:.3f} ms  nlp_iter={r['nlp_iter']}")
         vx_list = [r["phys_params"][min(i, N - 1)][0] for i in range(N + 1)]
+        # the solver only holds the QP of the last call
+        if plot_call_idx == n_calls - 1:
+            delta_C_list, delta_D_list = get_delta_CD_from_solver(acados_solver, N)
+        else:
+            delta_C_list, delta_D_list = None, None
         plot_acados_results(
             r["x_sol"], r["u_sol"], N, r["tf"],
             y_ref=r["y_ref"], y_ref_e=r["y_ref_e"],
@@ -1519,6 +1693,8 @@ def run_benchmark(n_calls=1, plot_call_idx=0):
             delta_min_list=r["delta_min_list"],
             delta_max_list=r["delta_max_list"],
             vx_list=vx_list,
+            delta_C_list=delta_C_list,
+            delta_D_list=delta_D_list,
         )
         kappa_list = [r["phys_params"][min(i, N - 1)][1] for i in range(N + 1)]
         visualize_in_cartesian(r["x_sol"], N, r["tf"], vx_list, kappa_list,
@@ -1781,6 +1957,9 @@ def load_and_solve_from_cpp_dump(json_path, plot=True, print_diagnostics=True):
     for k in range(0, N, max(1, N // 4)):
         logger.info("  u[%2d] = %s", k, u_sol[k])
 
+    # ---- QP convergence check (right after solve, before other getters) ----
+    print_qp_convergence_report(acados_solver, N)
+
     # ---- print A matrices, eigenvalues, and KKT condition number ----
     # (after solve so acados QP internal A is populated by linearization)
     _print_dynamics_and_kkt_diagnostics(stages, N, time_steps,
@@ -1805,7 +1984,8 @@ def load_and_solve_from_cpp_dump(json_path, plot=True, print_diagnostics=True):
         # print_qp_diagnostics 调用 acados C 层 qp_diagnostics / get_from_qp_in，
         # 在 dump-replay 场景下可能触发 segfault，默认跳过。
         # print_qp_diagnostics(acados_solver, N)
-
+    print_qp_residual_report(acados_solver, N, qp_res, nlp_res)
+    print_qp_diagnostics(acados_solver, N)
     if plot:
         y_ref = [np.array(stages[i]["yref"], dtype=float) for i in range(N)]
         y_ref_e = np.array(stages[N]["yref"], dtype=float)
@@ -1831,6 +2011,7 @@ def load_and_solve_from_cpp_dump(json_path, plot=True, print_diagnostics=True):
                          for i in range(N)]
 
         vx_from_dump = [float(stages[min(i, N - 1)]["p"][0]) for i in range(N + 1)]
+        delta_C_list, delta_D_list = get_delta_CD_from_solver(acados_solver, N)
 
         plot_acados_results(
             x_sol, u_sol, N, tf,
@@ -1843,6 +2024,7 @@ def load_and_solve_from_cpp_dump(json_path, plot=True, print_diagnostics=True):
             delta_min_list=delta_min_list, delta_max_list=delta_max_list,
             ws_x=ws_x_init, ws_u=ws_u_init,
             vx_list=vx_from_dump,
+            delta_C_list=delta_C_list, delta_D_list=delta_D_list,
         )
 
     return {
@@ -1918,6 +2100,7 @@ def run_deterministic_solve():
 
     print("\nPlotting deterministic solve (states, control, δ, Cartesian)...")
     vx_list = [res["phys_params"][min(i, N - 1)][0] for i in range(N + 1)]
+    delta_C_list, delta_D_list = get_delta_CD_from_solver(acados_solver, N)
     plot_acados_results(
         res["x_sol"], res["u_sol"], N, res["tf"],
         y_ref=res["y_ref"], y_ref_e=res["y_ref_e"],
@@ -1931,6 +2114,8 @@ def run_deterministic_solve():
         delta_min_list=res["delta_min_list"],
         delta_max_list=res["delta_max_list"],
         vx_list=vx_list,
+        delta_C_list=delta_C_list,
+        delta_D_list=delta_D_list,
     )
     kappa_list = [res["phys_params"][min(i, N - 1)][1] for i in range(N + 1)]
     visualize_in_cartesian(

@@ -148,7 +148,7 @@ int esa_mpc_ocp_acados_sim_create(esa_mpc_ocp_sim_solver_capsule * capsule)
  
     tmp_int = 4;
     sim_opts_set(esa_mpc_ocp_sim_config, esa_mpc_ocp_sim_opts, "num_stages", &tmp_int);
-    tmp_int = 1;
+    tmp_int = 14;
     sim_opts_set(esa_mpc_ocp_sim_config, esa_mpc_ocp_sim_opts, "num_steps", &tmp_int);
     tmp_bool = 0;
     sim_opts_set(esa_mpc_ocp_sim_config, esa_mpc_ocp_sim_opts, "jac_reuse", &tmp_bool);
