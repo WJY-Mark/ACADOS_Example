@@ -121,7 +121,7 @@ W_SLACK_FYF_L2 = 0.0          # quadratic penalty
 
 # Constraint 6: Soft rear slip angle (linear path constraint, row 1 of C)
 #   α_r = β − (lr/vx)*yaw_rate ∈ [ALPHA_R_MIN - sl, ALPHA_R_MAX + su]
-ALPHA_R_MAX = 3.0 / 180.0 * math.pi
+ALPHA_R_MAX = 5.0 / 180.0 * math.pi
 ALPHA_R_MIN = -ALPHA_R_MAX
 W_SLACK_ALPHA_R_L1 = 10000.0
 W_SLACK_ALPHA_R_L2 = 10000.0
@@ -134,12 +134,28 @@ W_BETA = 1e-2
 W_YAW_RATE = 15.0
 W_HEADING_ERROR = 20.0
 W_LATERAL_ERROR = 1.5
-# Physical weight for Fyf, auto-scaled by FYF_SCALE^2
+
+# ---- Cost mode switch -------------------------------------------------
+# The 5th residual row of Vx is shared by two alternative costs:
+#   USE_DELTA_LIN_COST = True : row = δ_lin, weight = W_DELTA_LIN
+#   USE_DELTA_LIN_COST = False: row = Fyf_n, weight = W_FYF_N
+# Exactly one is active; the other weight is unused.
+USE_DELTA_LIN_COST = True
+
+# Physical weight for Fyf, auto-scaled by FYF_SCALE^2 (switch = False)
 W_FYF_PHYSICAL = 1e-10
 W_FYF_N = W_FYF_PHYSICAL * (FYF_SCALE * FYF_SCALE)
 # Physical weight for dFyf, auto-scaled by DF_SCALE^2
 W_DFYF_PHYSICAL = 1.0e-8
 W_DFYF_N = W_DFYF_PHYSICAL * (DF_SCALE * DF_SCALE)
+# Weight on the linear front-wheel-angle estimate (switch = True)
+#   δ_lin = β + (lf/vx)*yaw_rate − (FYF_SCALE/CF_FIT)*Fyf_n
+# applied as W_DELTA_LIN * δ_lin² by replacing Vx[IDX_FYF, :] with c:
+#   cost_x = x^T (Q + W_DELTA_LIN*c*c^T) x,  c = [1, lf/vx, 0, 0, -FYF_SCALE/CF_FIT]
+# with Q the diagonal state weights (Fyf weight = 0). Vx is rebuilt per stage
+# because vx / lf vary; W stays constant and diagonal.
+# Units: 1/rad². Tune against W_HEADING_ERROR and DELTA_MAX (0.07 rad).
+W_DELTA_LIN = 1.0
 
 
 NX = 5
@@ -482,6 +498,57 @@ def compute_general_C(vx, lf=VEHICLE_LF, lr=VEHICLE_LR):
     return np.vstack([compute_delta_C(vx, lf), compute_alpha_r_C(vx, lr)])
 
 
+# LINEAR_LS residual layout (unchanged dimension):
+#   stage rows:    [β, yaw_rate, Δθ, lat_error, 5th row, dFyf_n]
+#   terminal rows: [β, yaw_rate, Δθ, lat_error, 5th row]
+# The 5th row is δ_lin (switch ON) or Fyf_n identity (switch OFF).
+NY = NX + NU
+NY_E = NX
+
+
+def fyf_slot_weight():
+    """Weight of the shared 5th W diagonal slot (δ_lin or Fyf_n)."""
+    return W_DELTA_LIN if USE_DELTA_LIN_COST else W_FYF_N
+
+
+def delta_cost_row(vx, lf=VEHICLE_LF):
+    """Coefficient row of δ_lin; identical to the δ constraint row."""
+    return compute_delta_C(vx, lf).ravel()
+
+
+def build_cost_Vx(vx, lf=VEHICLE_LF, use_delta_row=None):
+    """Stage Vx (NY, NX): identity; row IDX_FYF = δ_lin when the switch is on."""
+    if use_delta_row is None:
+        use_delta_row = USE_DELTA_LIN_COST
+    Vx = np.zeros((NY, NX))
+    Vx[:NX, :NX] = np.eye(NX)
+    if use_delta_row:
+        Vx[IDX_FYF, :] = delta_cost_row(vx, lf)
+    return Vx
+
+
+def build_cost_Vx_e(vx, lf=VEHICLE_LF, use_delta_row=None):
+    """Terminal Vx_e (NX, NX): identity; row IDX_FYF = δ_lin when switch is on."""
+    if use_delta_row is None:
+        use_delta_row = USE_DELTA_LIN_COST
+    Vx_e = np.eye(NX)
+    if use_delta_row:
+        Vx_e[IDX_FYF, :] = delta_cost_row(vx, lf)
+    return Vx_e
+
+
+def effective_state_cost(vx, lf=VEHICLE_LF, use_delta_row=None):
+    """State Hessian of the stage cost: Q_eff = Vxᵀ W Vx."""
+    if use_delta_row is None:
+        use_delta_row = USE_DELTA_LIN_COST
+    if not use_delta_row:
+        return np.diag([W_BETA, W_YAW_RATE, W_HEADING_ERROR,
+                        W_LATERAL_ERROR, W_FYF_N])
+    Q = np.diag([W_BETA, W_YAW_RATE, W_HEADING_ERROR, W_LATERAL_ERROR, 0.0])
+    c = delta_cost_row(vx, lf)
+    return Q + W_DELTA_LIN * np.outer(c, c)
+
+
 def set_acados_model(stage_n, tf, time_steps=None):
     """
     time_steps: optional array of length stage_n specifying per-stage dt.
@@ -505,24 +572,30 @@ def set_acados_model(stage_n, tf, time_steps=None):
 
     nx = model.x.size()[0]   # 5
     nu = model.u.size()[0]   # 1
-    ny = nx + nu             # 6
+    ny = nx + nu             # 6: [x(5); dFyf_n(1)]
+    ny_e = nx                # 5
 
     ocp.dims.N = stage_n
 
-    # cost: LINEAR_LS  y = Vx*x + Vu*u,  cost = ||y - yref||_W
+    # cost: LINEAR_LS  y = Vx*x + Vu*u,  cost = 0.5*||y - yref||_W
+    #   5th residual row: δ_lin (USE_DELTA_LIN_COST=True)
+    #                     Fyf_n (USE_DELTA_LIN_COST=False)
+    #   stage rows:    [β, yaw_rate, Δθ, lat_error, 5th row, dFyf_n]
+    #   terminal rows: [β, yaw_rate, Δθ, lat_error, 5th row]
+    # W is constant and diagonal; only Vx changes per stage when the δ_lin
+    # cost is active (vx / lf vary).
     ocp.cost.cost_type = "LINEAR_LS"
     ocp.cost.cost_type_e = "LINEAR_LS"
 
-    Q = np.diag([W_BETA, W_YAW_RATE, W_HEADING_ERROR,
-                 W_LATERAL_ERROR, W_FYF_N])
-    R = np.diag([W_DFYF_N])
-
-    Vx = np.zeros((ny, nx))
-    Vx[:nx, :nx] = np.eye(nx)
+    Vx = build_cost_Vx(VX_NOMINAL)       # placeholder, per-stage in run_single_solve
     Vu = np.zeros((ny, nu))
     Vu[nx, 0] = 1.0
 
-    W = scipy.linalg.block_diag(Q, R)
+    W = np.diag([W_BETA, W_YAW_RATE, W_HEADING_ERROR, W_LATERAL_ERROR,
+                 fyf_slot_weight(), W_DFYF_N])
+    W_e = np.diag([W_BETA, W_YAW_RATE, W_HEADING_ERROR, W_LATERAL_ERROR,
+                   fyf_slot_weight()])
+    Vx_e = build_cost_Vx_e(VX_NOMINAL)   # placeholder, per-stage in run_single_solve
 
     ocp.cost.W_0 = W
     ocp.cost.Vx_0 = Vx
@@ -534,9 +607,9 @@ def set_acados_model(stage_n, tf, time_steps=None):
     ocp.cost.Vu = Vu
     ocp.cost.yref = np.zeros(ny)
 
-    ocp.cost.W_e = Q
-    ocp.cost.Vx_e = np.eye(nx)
-    ocp.cost.yref_e = np.zeros(nx)
+    ocp.cost.W_e = W_e
+    ocp.cost.Vx_e = Vx_e
+    ocp.cost.yref_e = np.zeros(ny_e)
 
     # ------------------------------------------------------------------
     # Initial state x0 fixing (required by solve_for_x0)
@@ -743,11 +816,12 @@ def get_lat_error_bounds(N, time_steps):
 
 def get_reference(N):
     """Generate reference trajectory for the 5-state ESA MPC model.
-    y_ref: [beta, yaw_rate, delta_theta, lat_error, Fyf, dFyf_n]
-    y_ref_e: [beta, yaw_rate, delta_theta, lat_error, Fyf]
+    y_ref: [beta, yaw_rate, delta_theta, lat_error, 5th row, dFyf_n]
+    y_ref_e: [beta, yaw_rate, delta_theta, lat_error, 5th row]
+    (the 5th row is the δ_lin reference when USE_DELTA_LIN_COST=True,
+     otherwise the Fyf reference; both are normally 0)
     """
-    ny = 6  # nx(5) + nu(1)
-    nx = 5
+    ny = NX + NU
     y_ref = []
     for i in range(N):
         ref = np.zeros(ny)
@@ -759,7 +833,7 @@ def get_reference(N):
             ref[IDX_LATERAL_ERROR] = 3.0
         y_ref.append(ref)
 
-    y_ref_e = np.zeros(nx)
+    y_ref_e = np.zeros(NX)
     y_ref_e[IDX_LATERAL_ERROR] = 3.0
     return y_ref, y_ref_e
 
@@ -903,8 +977,8 @@ def plot_acados_results(
         u: array (N, 1)    — optimal control trajectory
         N: Number of control intervals
         tf: Final time
-        y_ref: list of (N,) refs, each shape (6,)
-        y_ref_e: terminal ref shape (5,)
+        y_ref: list of (N,) refs, each shape (NX + NU,) = (6,)
+        y_ref_e: terminal ref shape (NX,) = (5,)
         time_steps: optional per-stage dt array (length N) for non-uniform grids
         lat_lb_list, lat_ub_list: optional list length N+1 of 1-D arrays; lat_error
             bounds vs node time (step plot, same schedule as get_lat_error_bounds).
@@ -1513,6 +1587,10 @@ def run_single_solve(print_diagnostics, acados_solver, sim_solver, N, time_steps
 
     for i in range(N):
         acados_solver.set(i, 'p', solver_params[i])
+        # δ_lin cost row uses the same per-stage vx / lf as the constraint C row
+        acados_solver.cost_set(
+            i, "Vx", build_cost_Vx(phys_params[i][0], phys_params[i][6]),
+            api='new')
         if USE_STATE_REF:
             acados_solver.cost_set(i, "yref", y_ref[i])
         if i >= 1:
@@ -1534,6 +1612,9 @@ def run_single_solve(print_diagnostics, acados_solver, sim_solver, N, time_steps
         acados_solver.constraints_set(i, "ubu", np.array([dfyf_ub_list[i]]))
 
     acados_solver.set(N, 'p', solver_params[-1])
+    acados_solver.cost_set(
+        N, "Vx", build_cost_Vx_e(phys_params[-1][0], phys_params[-1][6]),
+        api='new')
     if USE_STATE_REF:
         acados_solver.cost_set(N, "yref", y_ref_e)
     acados_solver.constraints_set(
@@ -1701,10 +1782,9 @@ def run_benchmark(n_calls=1, plot_call_idx=0):
         # --- 4. Randomize yref ---
         lat_ref_target = 3.0 + rng.uniform(-0.5, 0.5)
         # lat_ref_target = -3.0 + rng.uniform(-0.5, 0.5)
-        ny = NX + NU
         y_ref = []
         for i in range(N):
-            ref = np.zeros(ny)
+            ref = np.zeros(NX + NU)
             ref[IDX_LATERAL_ERROR] = lat_ref_target
             y_ref.append(ref)
         y_ref_e = np.zeros(NX)
@@ -1878,7 +1958,8 @@ def run_benchmark(n_calls=1, plot_call_idx=0):
 
 
 def _print_dynamics_and_kkt_diagnostics(stages, N, time_steps,
-                                        acados_solver=None):
+                                        acados_solver=None,
+                                        use_delta_row=False):
     """
     Print per-stage continuous A matrix and eigenvalues, then overall KKT
     condition number.  Stages printed: every 10th + last 5.
@@ -1895,8 +1976,6 @@ def _print_dynamics_and_kkt_diagnostics(stages, N, time_steps,
 
     A_disc_list = []
     Bu_disc_list = []
-    Q_diag = np.array([W_BETA, W_YAW_RATE, W_HEADING_ERROR,
-                        W_LATERAL_ERROR, W_FYF_N])
 
     logger.info("=" * 72)
     logger.info("  DYNAMICS & EIGENVALUE DIAGNOSTICS")
@@ -1966,11 +2045,28 @@ def _print_dynamics_and_kkt_diagnostics(stages, N, time_steps,
                         "STABLE" if lam_h < 2.785 else ">>> UNSTABLE <<<")
 
     # ---- KKT condition number ----
-    Q_cost = np.diag(Q_diag)
-    R_cost = np.diag([W_DFYF_N])
-    W_e_flat = np.array(stages[N]["W"], dtype=float)
-    ny_e = stages[N]["ny"]
-    Q_e = W_e_flat.reshape((ny_e, ny_e), order='F')
+    # Cost Hessian in x: Q = Vxᵀ W Vx. With the δ_lin row layout Vx is not the
+    # identity, so it is rebuilt from the stage parameters (dump W is diagonal).
+    s0 = stages[0]
+    W0 = np.array(s0["W"], dtype=float).reshape((s0["ny"], s0["ny"]), order='F')
+    R_cost = W0[NX:NX + NU, NX:NX + NU]
+    W_e = np.array(stages[N]["W"], dtype=float).reshape(
+        (stages[N]["ny"], stages[N]["ny"]), order='F')
+    if use_delta_row:
+        p0 = np.array(s0["p"], dtype=float) if s0.get("np", 0) > 0 else None
+        vx0, lf0 = ((p0[0], p0[6]) if p0 is not None and p0.size >= N_PARAM_PHYS
+                    else (VX_NOMINAL, VEHICLE_LF))
+        pN = np.array(stages[N]["p"], dtype=float) if stages[N].get("np", 0) > 0 else None
+        vxN, lfN = ((pN[0], pN[6]) if pN is not None and pN.size >= N_PARAM_PHYS
+                    else (VX_NOMINAL, VEHICLE_LF))
+        Vx0 = build_cost_Vx(vx0, lf0, use_delta_row=True)
+        Vx_e = build_cost_Vx_e(vxN, lfN, use_delta_row=True)
+        Q_cost = Vx0.T @ W0 @ Vx0
+        Q_e = Vx_e.T @ W_e @ Vx_e
+    else:
+        # old dump: Vx = [I; 0] / I, so the x-block of W is Q directly
+        Q_cost = W0[:NX, :NX]
+        Q_e = W_e[:NX, :NX]
 
     logger.info("=" * 72)
     logger.info("  KKT CONDITION NUMBER (based on ZOH A)")
@@ -2023,7 +2119,11 @@ def load_and_solve_from_cpp_dump(json_path, plot=True, print_diagnostics=True):
     time_steps = np.array(data["time_steps"], dtype=float)
     tf = float(np.sum(time_steps))
     stages = data["stages"]
-    logger.info("loaded C++ NLP dump: N=%d, tf=%.3f, path=%s", N, tf, json_path)
+    # New C++ dumps set "cost_delta_row": true and update Vx per stage (row
+    # IDX_FYF = δ_lin). Old dumps use Vx = [I; 0] / I and are replayed as-is.
+    use_delta_row = bool(data.get("cost_delta_row", False))
+    logger.info("loaded C++ NLP dump: N=%d, tf=%.3f, path=%s  cost_delta_row=%s",
+                N, tf, json_path, use_delta_row)
 
     acados_solver, sim_solver = set_acados_model(N, tf, time_steps=time_steps)
 
@@ -2099,6 +2199,23 @@ def load_and_solve_from_cpp_dump(json_path, plot=True, print_diagnostics=True):
         # ---- parameters ----
         if np_i > 0:
             acados_solver.set(i, "p", np.array(s["p"], dtype=float))
+
+        # ---- cost Vx ----
+        # model default is the δ_lin-row layout; old dumps need the identity
+        # layout ([I; 0] stage, I terminal) to reproduce the old cost exactly.
+        if use_delta_row:
+            p_stage = (np.array(s["p"], dtype=float) if np_i > 0
+                       else np.array([]))
+            if p_stage.size >= N_PARAM_PHYS:
+                vx_i, lf_i = p_stage[0], p_stage[6]
+            else:
+                vx_i, lf_i = VX_NOMINAL, VEHICLE_LF
+            Vx_i = (build_cost_Vx_e(vx_i, lf_i, use_delta_row=True) if i == N
+                    else build_cost_Vx(vx_i, lf_i, use_delta_row=True))
+        else:
+            Vx_i = (np.eye(NX) if i == N
+                    else np.vstack([np.eye(NX), np.zeros((NU, NX))]))
+        acados_solver.cost_set(i, "Vx", Vx_i, api='new')
 
         # ---- state bounds (stage 0 由 solve_for_x0 处理) ----
         if i > 0 and nbx > 0:
@@ -2177,7 +2294,8 @@ def load_and_solve_from_cpp_dump(json_path, plot=True, print_diagnostics=True):
     # ---- print A matrices, eigenvalues, and KKT condition number ----
     # (after solve so acados QP internal A is populated by linearization)
     _print_dynamics_and_kkt_diagnostics(stages, N, time_steps,
-                                        acados_solver=acados_solver)
+                                        acados_solver=acados_solver,
+                                        use_delta_row=use_delta_row)
 
     if print_diagnostics:
         qp_res, nlp_res = None, None
@@ -2293,10 +2411,9 @@ def run_deterministic_solve():
     x0 = np.array([0.0, 0.0, 0.0, 0.0, 0.0])
 
     lat_ref = 3.0
-    ny = NX + NU
     y_ref = []
     for i in range(N):
-        ref = np.zeros(ny)
+        ref = np.zeros(NX + NU)
         ref[IDX_LATERAL_ERROR] = lat_ref
         y_ref.append(ref)
     y_ref_e = np.zeros(NX)

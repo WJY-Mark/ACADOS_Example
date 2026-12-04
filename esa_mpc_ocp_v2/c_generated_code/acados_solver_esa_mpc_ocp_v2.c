@@ -545,7 +545,7 @@ void esa_mpc_ocp_v2_acados_setup_nlp_in(esa_mpc_ocp_v2_solver_capsule* capsule, 
     W_0[1+(NY0) * 1] = 15;
     W_0[2+(NY0) * 2] = 20;
     W_0[3+(NY0) * 3] = 1.5;
-    W_0[4+(NY0) * 4] = 0.01;
+    W_0[4+(NY0) * 4] = 1;
     W_0[5+(NY0) * 5] = 1;
     ocp_nlp_cost_model_set(nlp_config, nlp_dims, nlp_in, 0, "W", W_0);
     free(W_0);
@@ -555,7 +555,9 @@ void esa_mpc_ocp_v2_acados_setup_nlp_in(esa_mpc_ocp_v2_solver_capsule* capsule, 
     Vx_0[1+(NY0) * 1] = 1;
     Vx_0[2+(NY0) * 2] = 1;
     Vx_0[3+(NY0) * 3] = 1;
-    Vx_0[4+(NY0) * 4] = 1;
+    Vx_0[4+(NY0) * 0] = 1;
+    Vx_0[4+(NY0) * 1] = 0.0475591494459419;
+    Vx_0[4+(NY0) * 4] = 0.10565432707471896;
     ocp_nlp_cost_model_set(nlp_config, nlp_dims, nlp_in, 0, "Vx", Vx_0);
     free(Vx_0);
     double* Vu_0 = calloc(NY0*NU, sizeof(double));
@@ -577,7 +579,7 @@ void esa_mpc_ocp_v2_acados_setup_nlp_in(esa_mpc_ocp_v2_solver_capsule* capsule, 
     W[1+(NY) * 1] = 15;
     W[2+(NY) * 2] = 20;
     W[3+(NY) * 3] = 1.5;
-    W[4+(NY) * 4] = 0.01;
+    W[4+(NY) * 4] = 1;
     W[5+(NY) * 5] = 1;
 
     for (int i = 1; i < N; i++)
@@ -591,7 +593,9 @@ void esa_mpc_ocp_v2_acados_setup_nlp_in(esa_mpc_ocp_v2_solver_capsule* capsule, 
     Vx[1+(NY) * 1] = 1;
     Vx[2+(NY) * 2] = 1;
     Vx[3+(NY) * 3] = 1;
-    Vx[4+(NY) * 4] = 1;
+    Vx[4+(NY) * 0] = 1;
+    Vx[4+(NY) * 1] = 0.0475591494459419;
+    Vx[4+(NY) * 4] = 0.10565432707471896;
     for (int i = 1; i < N; i++)
     {
         ocp_nlp_cost_model_set(nlp_config, nlp_dims, nlp_in, i, "Vx", Vx);
@@ -619,7 +623,7 @@ void esa_mpc_ocp_v2_acados_setup_nlp_in(esa_mpc_ocp_v2_solver_capsule* capsule, 
     W_e[1+(NYN) * 1] = 15;
     W_e[2+(NYN) * 2] = 20;
     W_e[3+(NYN) * 3] = 1.5;
-    W_e[4+(NYN) * 4] = 0.01;
+    W_e[4+(NYN) * 4] = 1;
     ocp_nlp_cost_model_set(nlp_config, nlp_dims, nlp_in, N, "W", W_e);
     free(W_e);
     double* Vx_e = calloc(NYN*NX, sizeof(double));
@@ -628,7 +632,9 @@ void esa_mpc_ocp_v2_acados_setup_nlp_in(esa_mpc_ocp_v2_solver_capsule* capsule, 
     Vx_e[1+(NYN) * 1] = 1;
     Vx_e[2+(NYN) * 2] = 1;
     Vx_e[3+(NYN) * 3] = 1;
-    Vx_e[4+(NYN) * 4] = 1;
+    Vx_e[4+(NYN) * 0] = 1;
+    Vx_e[4+(NYN) * 1] = 0.0475591494459419;
+    Vx_e[4+(NYN) * 4] = 0.10565432707471896;
     ocp_nlp_cost_model_set(nlp_config, nlp_dims, nlp_in, N, "Vx", Vx_e);
     free(Vx_e);
 
@@ -783,9 +789,9 @@ void esa_mpc_ocp_v2_acados_setup_nlp_in(esa_mpc_ocp_v2_solver_capsule* capsule, 
     C[1+NG * 0] = 1;
     C[1+NG * 1] = -0.043456124588200064;
     lg[0] = -0.07;
-    lg[1] = -0.05235987755982988;
+    lg[1] = -0.08726646259971647;
     ug[0] = 0.07;
-    ug[1] = 0.05235987755982988;
+    ug[1] = 0.08726646259971647;
 
     for (int i = 0; i < N; i++)
     {
@@ -914,8 +920,8 @@ void esa_mpc_ocp_v2_acados_setup_nlp_in(esa_mpc_ocp_v2_solver_capsule* capsule, 
     C_e[1+NGN * 1] = -0.043456124588200064;
     lg_e[0] = -0.07;
     ug_e[0] = 0.07;
-    lg_e[1] = -0.05235987755982988;
-    ug_e[1] = 0.05235987755982988;
+    lg_e[1] = -0.08726646259971647;
+    ug_e[1] = 0.08726646259971647;
 
     ocp_nlp_constraints_model_set(nlp_config, nlp_dims, nlp_in, nlp_out, N, "C", C_e);
     ocp_nlp_constraints_model_set(nlp_config, nlp_dims, nlp_in, nlp_out, N, "lg", lg_e);
